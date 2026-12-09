@@ -76,6 +76,56 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 		SeedDiagramFromEnvironment();
 	}
 
+	private const int MaxLoggedEntries = 500;
+	private const int MaxLoggedStringLength = 128;
+
+	private static bool IsControlAuthorized(HttpRequest request)
+	{
+		string? expected = Env("TRVIS_CONTROL_TOKEN");
+		string? header = request.Headers["Authorization"];
+		const string prefix = "Bearer ";
+		if (expected is null || header is null || !header.StartsWith(prefix, StringComparison.Ordinal))
+			return false;
+		byte[] presented = Encoding.UTF8.GetBytes(header[prefix.Length..].Trim());
+		byte[] wanted = Encoding.UTF8.GetBytes(expected);
+		return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(presented, wanted);
+	}
+
+	private static string? Clip(string? value)
+		=> value is { Length: > MaxLoggedStringLength } ? value[..MaxLoggedStringLength] : value;
+
+	private static void EnqueueBounded<T>(ConcurrentQueue<T> queue, T item)
+	{
+		queue.Enqueue(item);
+		while (queue.Count > MaxLoggedEntries && queue.TryDequeue(out _)) { }
+	}
+
+	private void LogHttpQuery(ReceivedHttpQueryDto entry)
+		=> EnqueueBounded(_httpQueryLog, entry with
+		{
+			WorkGroupId = Clip(entry.WorkGroupId),
+			WorkId = Clip(entry.WorkId),
+			TrainId = Clip(entry.TrainId),
+		});
+
+	private void LogRequest(ReceivedRequestDto entry)
+		=> EnqueueBounded(_receivedRequests, entry with
+		{
+			DiagramId = Clip(entry.DiagramId),
+			TrainNumber = Clip(entry.TrainNumber),
+			TrainId = Clip(entry.TrainId),
+			MatchMode = Clip(entry.MatchMode),
+			NotificationId = Clip(entry.NotificationId),
+		});
+
+	private async Task SendDiagramInfoAfterConnectAsync(WebSocketConnection ws)
+	{
+		await Task.Delay(TimeSpan.FromSeconds(2));
+		string? msg = BuildDiagramInfoMessage(null);
+		if (msg is not null && ws.IsOpen)
+			await TrySendAsync(ws, msg);
+	}
+
 	private void SeedDiagramFromEnvironment()
 	{
 		string? name = Env("TRVIS_DIAGRAM_NAME");
@@ -101,9 +151,10 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 	{
 		if (request.Path.StartsWith("/control", StringComparison.OrdinalIgnoreCase))
 		{
-			string? token = Env("TRVIS_CONTROL_TOKEN");
-			if (token is not null && request.QueryString["token"] != token)
-				return Error(HttpStatusCode.Unauthorized, "Control API token required");
+			if (Env("TRVIS_CONTROL_TOKEN") is null)
+				return Error(HttpStatusCode.Forbidden, "Control API is disabled: TRVIS_CONTROL_TOKEN is not set");
+			if (!IsControlAuthorized(request))
+				return Error(HttpStatusCode.Unauthorized, "Control API requires a valid bearer token");
 			return await HandleControlApiAsync(request);
 		}
 
@@ -119,7 +170,7 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 	/// </summary>
 	private HttpResponse HandleSyncEndpoint(HttpRequest request)
 	{
-		_httpQueryLog.Enqueue(new ReceivedHttpQueryDto(
+		LogHttpQuery(new ReceivedHttpQueryDto(
 			WorkGroupId: request.QueryString["workgroup"],
 			WorkId: request.QueryString["work"],
 			TrainId: request.QueryString["train"],
@@ -968,6 +1019,7 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 		string id = Guid.NewGuid().ToString("N");
 		var state = new ClientState(id, ws);
 		_wsClients[id] = state;
+		_ = SendDiagramInfoAfterConnectAsync(ws);
 
 		try
 		{
@@ -1014,7 +1066,7 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 				switch (messageType)
 				{
 					case "RequestServerInfo":
-						_receivedRequests.Enqueue(new ReceivedRequestDto(
+						LogRequest(new ReceivedRequestDto(
 							ConnectionId: client.ConnectionId,
 							MessageType: messageType,
 							DiagramId: null,
@@ -1024,7 +1076,7 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 					case "RequestDiagramInfo":
 						{
 							string? diagramId = TryGetString(root, "DiagramId");
-							_receivedRequests.Enqueue(new ReceivedRequestDto(
+							LogRequest(new ReceivedRequestDto(
 								ConnectionId: client.ConnectionId,
 								MessageType: messageType,
 								DiagramId: diagramId,
@@ -1039,7 +1091,7 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 							string? requestId = TryGetString(root, "RequestId");
 							string? trainNumber = TryGetString(root, "TrainNumber");
 							string? matchMode = TryGetString(root, "MatchMode");
-							_receivedRequests.Enqueue(new ReceivedRequestDto(
+							LogRequest(new ReceivedRequestDto(
 								ConnectionId: client.ConnectionId,
 								MessageType: messageType,
 								DiagramId: null,
@@ -1055,7 +1107,7 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 					case "RequestTrainTimetable":
 						{
 							string? trainId = TryGetString(root, "TrainId");
-							_receivedRequests.Enqueue(new ReceivedRequestDto(
+							LogRequest(new ReceivedRequestDto(
 								ConnectionId: client.ConnectionId,
 								MessageType: messageType,
 								DiagramId: null,
@@ -1073,7 +1125,7 @@ public sealed class ReferenceNetworkSyncServer : IDisposable
 							// 通告の受領。テスト用に受領した Id を記録する
 							// (応答メッセージは規定されていないため返信しない)。
 							string? notificationId = TryGetString(root, "Id");
-							_receivedRequests.Enqueue(new ReceivedRequestDto(
+							LogRequest(new ReceivedRequestDto(
 								ConnectionId: client.ConnectionId,
 								MessageType: messageType,
 								DiagramId: null,
